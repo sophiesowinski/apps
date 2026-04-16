@@ -15,6 +15,7 @@ class EntryCloner {
   private setReferencesCount: (count: number) => void;
   private setClonesCount: (count: number) => void;
   private setUpdatesCount: (count: number) => void;
+  private skipFields: string[];
 
   constructor(
     cma: CMAClient,
@@ -22,7 +23,8 @@ class EntryCloner {
     entryId: string,
     setReferencesCount: (count: number) => void,
     setClonesCount: (count: number) => void,
-    setUpdatesCount: (count: number) => void
+    setUpdatesCount: (count: number) => void,
+    skipFields: string[] = []
   ) {
     this.cma = cma;
     this.parameters = parameters;
@@ -30,6 +32,7 @@ class EntryCloner {
     this.setReferencesCount = setReferencesCount;
     this.setClonesCount = setClonesCount;
     this.setUpdatesCount = setUpdatesCount;
+    this.skipFields = skipFields;
   }
 
   async cloneEntry(): Promise<EntryProps> {
@@ -39,6 +42,10 @@ class EntryCloner {
     await this.createClones();
     await this.updateReferenceTree();
     return this.clones[this.entryId] as EntryProps;
+  }
+
+  getClonedEntries(): EntryProps[] {
+    return Object.values(this.clones);
   }
 
   async getReferencesQty(): Promise<number> {
@@ -63,6 +70,7 @@ class EntryCloner {
       this.setReferencesCount(Object.keys(this.references).length);
 
       for (const fieldName in entry.fields) {
+        if (this.skipFields.includes(fieldName)) continue;
         const field = entry.fields[fieldName];
 
         for (const locale in field) {
@@ -141,38 +149,53 @@ class EntryCloner {
   private async inspectField(fieldValue: any): Promise<void> {
     if (!fieldValue) return;
 
-    if (this.isReferenceArray(fieldValue)) {
-      await Promise.all(
-        fieldValue.map((f: any) => {
-          return this.inspectField(f);
-        })
-      );
+    if (this.isReference(fieldValue)) {
+      await this.findReferences(fieldValue.sys.id);
       return;
     }
 
-    if (this.isReference(fieldValue)) {
-      await this.findReferences(fieldValue.sys.id);
+    if (Array.isArray(fieldValue)) {
+      await Promise.all(fieldValue.map((item) => this.inspectField(item)));
+      return;
+    }
+
+    if (typeof fieldValue === 'object') {
+      await Promise.all(
+          Object.values(fieldValue).map((value) => this.inspectField(value))
+      );
     }
   }
 
   private async updateReferencesOnField(fieldValue: any): Promise<boolean> {
     if (!fieldValue) return false;
 
-    if (this.isReferenceArray(fieldValue)) {
-      const didUpdateArray = await Promise.all(
-        fieldValue.map((f: any) => {
-          return this.updateReferencesOnField(f);
-        })
-      );
-      return didUpdateArray.some((didUpdate) => didUpdate);
-    }
-
     if (this.isReference(fieldValue)) {
       const clone = this.clones[fieldValue.sys.id];
+
       if (clone !== undefined) {
         fieldValue.sys.id = clone.sys.id;
         return true;
       }
+
+      return false;
+    }
+
+    if (Array.isArray(fieldValue)) {
+      const results = await Promise.all(
+          fieldValue.map((item) => this.updateReferencesOnField(item))
+      );
+
+      return results.some(Boolean);
+    }
+
+    if (typeof fieldValue === 'object') {
+      const results = await Promise.all(
+          Object.values(fieldValue).map((value) =>
+              this.updateReferencesOnField(value)
+          )
+      );
+
+      return results.some(Boolean);
     }
 
     return false;
@@ -191,10 +214,11 @@ class EntryCloner {
     const titleField = contentType.fields.find((field) => field.id === contentType.displayField);
 
     // Update title field for the clone
-    if (titleField && entryFields[titleField.id]) {
+    if (this.parameters.cloneText != null && this.parameters.cloneText !== '' && titleField && entryFields[titleField.id]) {
       const titleFieldValues = entryFields[titleField.id];
       for (const locale in titleFieldValues) {
         const title = titleFieldValues[locale];
+        if (title == null) continue;
         titleFieldValues[locale] = this.parameters.cloneTextBefore
           ? `${this.parameters.cloneText} ${title}`
           : `${title} ${this.parameters.cloneText}`;
